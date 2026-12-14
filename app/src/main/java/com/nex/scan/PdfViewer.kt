@@ -248,7 +248,7 @@ private fun PagesView(doc: PdfDoc) {
         val maxScale = 4f
 
         val pageH = remember(doc, basePx) {
-            FloatArray(doc.pageCount) { (basePx - 2 * padPx) * doc.ratios[it] }
+            FloatArray(doc.pageCount) { (basePx - 2 * padPx) / doc.ratios[it] }
         }
         val tops = remember(pageH) {
             FloatArray(pageH.size).also { t ->
