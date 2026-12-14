@@ -11,8 +11,8 @@ import android.os.ParcelFileDescriptor
 import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateDecay
-import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -232,6 +232,7 @@ fun PdfViewer(uri: Uri, title: String, onBack: () -> Unit) {
 private fun PagesView(doc: PdfDoc) {
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val decay = rememberSplineBasedDecay<Float>()
 
     var scale by remember { mutableFloatStateOf(1f) }
     var tx by remember { mutableFloatStateOf(0f) }
@@ -281,7 +282,6 @@ private fun PagesView(doc: PdfDoc) {
 
         fun fling(vx: Float, vy: Float) {
             cancelFling()
-            val decay = exponentialDecay<Float>()
             flingJobs += scope.launch {
                 AnimationState(initialValue = ty, initialVelocity = vy).animateDecay(decay) {
                     val c = clampY(value, scale)
@@ -395,14 +395,19 @@ private fun PagesView(doc: PdfDoc) {
             ) {
                 val widthPx = (basePx * renderScale).toInt().coerceIn(200, 2400)
                 for (i in 0 until doc.pageCount) {
-                    val vis = remember(i, tops, viewH) {
+                    // 2 = render, 1 = pertahankan bitmap yang ada, 0 = kosongkan (jauh dari layar)
+                    val zone = remember(i, tops, viewH) {
                         derivedStateOf {
                             val top = tops[i] * scale + ty
                             val bottom = (tops[i] + pageH[i]) * scale + ty
-                            bottom > -viewH && top < viewH * 2f
+                            when {
+                                bottom > -viewH * 1.5f && top < viewH * 2.5f -> 2
+                                bottom > -viewH * 3f && top < viewH * 4f -> 1
+                                else -> 0
+                            }
                         }
                     }
-                    PageItem(doc, i, widthPx, vis)
+                    PageItem(doc, i, widthPx, zone)
                 }
             }
         }
@@ -422,15 +427,17 @@ private fun PagesView(doc: PdfDoc) {
 }
 
 @Composable
-private fun PageItem(doc: PdfDoc, index: Int, widthPx: Int, visibleState: State<Boolean>) {
+private fun PageItem(doc: PdfDoc, index: Int, widthPx: Int, zoneState: State<Int>) {
     var bmp by remember(index) { mutableStateOf<Bitmap?>(null) }
-    val visible = visibleState.value
+    val zone = zoneState.value
+    val render = zone == 2
+    val clear = zone == 0
 
-    LaunchedEffect(index, widthPx, visible) {
-        if (visible) {
+    LaunchedEffect(index, widthPx, render, clear) {
+        if (render) {
             val b = withContext(Dispatchers.IO) { doc.render(index, widthPx) }
             if (b != null) bmp = b
-        } else {
+        } else if (clear) {
             bmp = null
         }
     }
