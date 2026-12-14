@@ -8,30 +8,30 @@ import android.graphics.Color as AColor
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import androidx.compose.animation.core.AnimationState
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateDecay
+import androidx.compose.animation.core.exponentialDecay
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentWidth
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -50,10 +50,13 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,25 +65,31 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
-import kotlin.math.roundToInt
+import kotlin.math.abs
+import kotlin.math.min
 
 class PdfDoc(private val renderer: PdfRenderer, private val pfd: ParcelFileDescriptor) {
     private val lock = Mutex()
@@ -204,7 +213,7 @@ fun PdfViewer(uri: Uri, title: String, onBack: () -> Unit) {
                     error!!,
                     modifier = Modifier.align(Alignment.Center).padding(24.dp),
                     color = cs.onSurfaceVariant,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    textAlign = TextAlign.Center
                 )
                 d == null -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                 else -> PagesView(d)
@@ -213,97 +222,186 @@ fun PdfViewer(uri: Uri, title: String, onBack: () -> Unit) {
     }
 }
 
-private class Anchor(val index: Int, val fy: Float, val fx: Float)
-
+/**
+ * Semua halaman diletakkan di satu kanvas. Zoom dan geser hanya mengubah satu transformasi
+ * (skala + translasi), seperti aplikasi PDF pada umumnya, jadi titik di bawah jari
+ * tetap di tempatnya dan tidak bergantung pada tata letak daftar.
+ */
 @Composable
 private fun PagesView(doc: PdfDoc) {
     val density = LocalDensity.current
-    val listState = rememberLazyListState()
-    var scale by remember { mutableFloatStateOf(1f) }
-    var renderScale by remember { mutableFloatStateOf(1f) }
-    var offX by remember { mutableFloatStateOf(0f) }
+    val scope = rememberCoroutineScope()
 
-    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+    var scale by remember { mutableFloatStateOf(1f) }
+    var tx by remember { mutableFloatStateOf(0f) }
+    var ty by remember { mutableFloatStateOf(0f) }
+    var renderScale by remember { mutableFloatStateOf(1f) }
+    val flingJobs = remember { mutableListOf<Job>() }
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
         val baseW = maxWidth
         val basePx = with(density) { baseW.toPx() }
+        val viewH = with(density) { maxHeight.toPx() }
         val padPx = with(density) { 8.dp.toPx() }
+        val maxScale = 4f
 
-        fun clampX(x: Float, s: Float): Float = x.coerceIn(-(basePx * s - basePx), 0f)
+        val pageH = remember(doc, basePx) {
+            FloatArray(doc.pageCount) { (basePx - 2 * padPx) * doc.ratios[it] }
+        }
+        val tops = remember(pageH) {
+            FloatArray(pageH.size).also { t ->
+                var y = padPx
+                for (i in pageH.indices) {
+                    t[i] = y
+                    y += pageH[i] + padPx
+                }
+            }
+        }
+        val contentH = (if (tops.isEmpty()) 0f else tops.last() + pageH.last()) + padPx
 
-        // Catat titik konten yang sedang berada di bawah posisi p.
-        fun anchorAt(p: Offset): Anchor {
-            val items = listState.layoutInfo.visibleItemsInfo
-            val item = items.lastOrNull { it.offset + padPx <= p.y } ?: items.firstOrNull()
-            val fy = if (item != null && item.size > 0) (p.y - (item.offset + padPx)) / item.size else 0f
-            return Anchor(item?.index ?: 0, fy, (p.x - offX) / (basePx * scale))
+        fun clampX(x: Float, s: Float): Float = x.coerceIn(min(0f, basePx - basePx * s), 0f)
+        fun clampY(y: Float, s: Float): Float = y.coerceIn(min(0f, viewH - contentH * s), 0f)
+
+        fun cancelFling() {
+            flingJobs.forEach { it.cancel() }
+            flingJobs.clear()
         }
 
-        // Atur skala baru sehingga titik anchor berada di posisi cur. Dihitung mutlak
-        // dari anchor, bukan dari tata letak lama, jadi tidak ada geseran yang menumpuk.
-        fun applyAnchor(a: Anchor, cur: Offset, newScale: Float) {
-            val s = newScale.coerceIn(1f, 4f)
-            val newSize = (basePx * s - 2 * padPx) * doc.ratios[a.index]
-            listState.requestScrollToItem(a.index, (padPx - cur.y + a.fy * newSize).roundToInt())
-            offX = clampX(cur.x - a.fx * basePx * s, s)
+        // Titik konten yang tadinya di prevC dipindah ke curC, sambil skala berubah z kali.
+        fun transformBy(prevC: Offset, curC: Offset, z: Float) {
+            val s = (scale * z).coerceIn(1f, maxScale)
+            val r = s / scale
+            val nx = curC.x - (prevC.x - tx) * r
+            val ny = curC.y - (prevC.y - ty) * r
             scale = s
+            tx = clampX(nx, s)
+            ty = clampY(ny, s)
+        }
+
+        fun fling(vx: Float, vy: Float) {
+            cancelFling()
+            val decay = exponentialDecay<Float>()
+            flingJobs += scope.launch {
+                AnimationState(initialValue = ty, initialVelocity = vy).animateDecay(decay) {
+                    val c = clampY(value, scale)
+                    ty = c
+                    if (c != value) cancelAnimation()
+                }
+            }
+            flingJobs += scope.launch {
+                AnimationState(initialValue = tx, initialVelocity = vx).animateDecay(decay) {
+                    val c = clampX(value, scale)
+                    tx = c
+                    if (c != value) cancelAnimation()
+                }
+            }
+        }
+
+        LaunchedEffect(basePx, viewH) {
+            tx = clampX(tx, scale)
+            ty = clampY(ty, scale)
+        }
+
+        val current by remember(tops) {
+            derivedStateOf {
+                val yc = (viewH / 2f - ty) / scale
+                var idx = 0
+                for (i in tops.indices) {
+                    if (tops[i] <= yc) idx = i else break
+                }
+                idx
+            }
         }
 
         Box(
             Modifier
                 .fillMaxSize()
                 .clipToBounds()
-                .pointerInput(basePx) {
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                        var anchor: Anchor? = null
-                        var lastCount = 0
-                        do {
-                            val ev = awaitPointerEvent(PointerEventPass.Initial)
-                            val n = ev.changes.count { it.pressed }
-                            if (n >= 2) {
-                                val cur = ev.calculateCentroid(useCurrent = true)
-                                if (cur.isSpecified) {
-                                    val a = anchor
-                                    if (a == null || n != lastCount) {
-                                        anchor = anchorAt(cur)
-                                    } else {
-                                        applyAnchor(a, cur, scale * ev.calculateZoom())
-                                    }
-                                }
-                                lastCount = n
-                                ev.changes.forEach { it.consume() }
-                            } else {
-                                anchor = null
-                                lastCount = n
-                                if (scale > 1f && n == 1) {
-                                    val c = ev.changes.first()
-                                    offX = clampX(offX + c.positionChange().x, scale)
-                                }
-                            }
-                        } while (ev.changes.any { it.pressed })
-                        renderScale = scale
-                    }
-                }
-                .pointerInput(basePx) {
+                .pointerInput(basePx, viewH) {
                     detectTapGestures(onDoubleTap = { o ->
+                        cancelFling()
                         val target = if (scale > 1.5f) 1f else 2.5f
-                        applyAnchor(anchorAt(o), o, target)
-                        renderScale = scale
+                        val from = scale
+                        scope.launch {
+                            animate(0f, 1f, animationSpec = tween(220)) { f, _ ->
+                                val want = from + (target - from) * f
+                                transformBy(o, o, want / scale)
+                            }
+                            renderScale = scale
+                        }
                     })
                 }
+                .pointerInput(basePx, viewH) {
+                    val slop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        cancelFling()
+                        val vt = VelocityTracker()
+                        var pastSlop = false
+                        var zoomAcc = 1f
+                        var panAcc = Offset.Zero
+                        var lastN = 1
+                        do {
+                            val ev = awaitPointerEvent()
+                            val n = ev.changes.count { it.pressed }
+                            if (ev.changes.none { it.isConsumed }) {
+                                val z = ev.calculateZoom()
+                                val pan = ev.calculatePan()
+                                if (!pastSlop) {
+                                    zoomAcc *= z
+                                    panAcc += pan
+                                    val zoomMotion = abs(1f - zoomAcc) * ev.calculateCentroidSize(useCurrent = false)
+                                    if (zoomMotion > slop || panAcc.getDistance() > slop) pastSlop = true
+                                }
+                                if (pastSlop) {
+                                    val prevC = ev.calculateCentroid(useCurrent = false)
+                                    val curC = ev.calculateCentroid(useCurrent = true)
+                                    if (prevC.isSpecified && curC.isSpecified && (z != 1f || pan != Offset.Zero)) {
+                                        transformBy(prevC, curC, z)
+                                    }
+                                    if (n == 1) {
+                                        if (lastN != 1) vt.resetTracking()
+                                        ev.changes.firstOrNull { it.pressed }?.let { vt.addPointerInputChange(it) }
+                                    } else {
+                                        vt.resetTracking()
+                                    }
+                                    ev.changes.forEach { if (it.positionChanged()) it.consume() }
+                                }
+                            }
+                            if (n > 0) lastN = n
+                        } while (ev.changes.any { it.pressed })
+                        renderScale = scale
+                        if (pastSlop) {
+                            val v = vt.calculateVelocity()
+                            if (abs(v.x) > 50f || abs(v.y) > 50f) fling(v.x, v.y)
+                        }
+                    }
+                }
         ) {
-            LazyColumn(
+            Column(
                 modifier = Modifier
-                    .wrapContentWidth(Alignment.Start, unbounded = true)
-                    .width(baseW * scale)
-                    .fillMaxHeight()
-                    .offset { IntOffset(offX.roundToInt(), 0) },
-                state = listState,
-                contentPadding = PaddingValues(8.dp),
+                    .wrapContentHeight(Alignment.Top, unbounded = true)
+                    .width(baseW)
+                    .graphicsLayer {
+                        transformOrigin = TransformOrigin(0f, 0f)
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = tx
+                        translationY = ty
+                    }
+                    .padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                itemsIndexed(List(doc.pageCount) { it }) { index, _ ->
-                    PageItem(doc, index, (basePx * renderScale).toInt().coerceIn(200, 2400))
+                val widthPx = (basePx * renderScale).toInt().coerceIn(200, 2400)
+                for (i in 0 until doc.pageCount) {
+                    val vis = remember(i, tops, viewH) {
+                        derivedStateOf {
+                            val top = tops[i] * scale + ty
+                            val bottom = (tops[i] + pageH[i]) * scale + ty
+                            bottom > -viewH && top < viewH * 2f
+                        }
+                    }
+                    PageItem(doc, i, widthPx, vis)
                 }
             }
         }
@@ -314,7 +412,7 @@ private fun PagesView(doc: PdfDoc) {
             color = Color(0xCC0F1B33)
         ) {
             Text(
-                "${listState.firstVisibleItemIndex + 1} / ${doc.pageCount}",
+                "${current + 1} / ${doc.pageCount}",
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                 color = Color.White, fontSize = 13.sp
             )
@@ -323,12 +421,17 @@ private fun PagesView(doc: PdfDoc) {
 }
 
 @Composable
-private fun PageItem(doc: PdfDoc, index: Int, widthPx: Int) {
+private fun PageItem(doc: PdfDoc, index: Int, widthPx: Int, visibleState: State<Boolean>) {
     var bmp by remember(index) { mutableStateOf<Bitmap?>(null) }
+    val visible = visibleState.value
 
-    LaunchedEffect(index, widthPx) {
-        val b = withContext(Dispatchers.IO) { doc.render(index, widthPx) }
-        if (b != null) bmp = b
+    LaunchedEffect(index, widthPx, visible) {
+        if (visible) {
+            val b = withContext(Dispatchers.IO) { doc.render(index, widthPx) }
+            if (b != null) bmp = b
+        } else {
+            bmp = null
+        }
     }
 
     Box(
