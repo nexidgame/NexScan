@@ -213,6 +213,8 @@ fun PdfViewer(uri: Uri, title: String, onBack: () -> Unit) {
     }
 }
 
+private class Anchor(val index: Int, val fy: Float, val fx: Float)
+
 @Composable
 private fun PagesView(doc: PdfDoc) {
     val density = LocalDensity.current
@@ -228,23 +230,22 @@ private fun PagesView(doc: PdfDoc) {
 
         fun clampX(x: Float, s: Float): Float = x.coerceIn(-(basePx * s - basePx), 0f)
 
-        // Zoom dengan titik tetap: titik 'prev' (posisi jari sebelumnya) pindah ke 'cur'.
-        fun zoomAbout(prev: Offset, cur: Offset, z: Float) {
-            val old = scale
-            val new = (old * z).coerceIn(1f, 4f)
-            val r = new / old
-            val info = listState.layoutInfo
-            val item = info.visibleItemsInfo.lastOrNull { it.offset <= prev.y }
-                ?: info.visibleItemsInfo.firstOrNull()
-            if (item != null && item.size > 0) {
-                val oldW = basePx * old - 2 * padPx
-                val newW = basePx * new - 2 * padPx
-                val f = (prev.y - item.offset) / item.size
-                val newSize = item.size * newW / oldW
-                listState.requestScrollToItem(item.index, (padPx - cur.y + f * newSize).roundToInt())
-            }
-            offX = clampX(cur.x - (prev.x - offX) * r, new)
-            scale = new
+        // Catat titik konten yang sedang berada di bawah posisi p.
+        fun anchorAt(p: Offset): Anchor {
+            val items = listState.layoutInfo.visibleItemsInfo
+            val item = items.lastOrNull { it.offset + padPx <= p.y } ?: items.firstOrNull()
+            val fy = if (item != null && item.size > 0) (p.y - (item.offset + padPx)) / item.size else 0f
+            return Anchor(item?.index ?: 0, fy, (p.x - offX) / (basePx * scale))
+        }
+
+        // Atur skala baru sehingga titik anchor berada di posisi cur. Dihitung mutlak
+        // dari anchor, bukan dari tata letak lama, jadi tidak ada geseran yang menumpuk.
+        fun applyAnchor(a: Anchor, cur: Offset, newScale: Float) {
+            val s = newScale.coerceIn(1f, 4f)
+            val newSize = (basePx * s - 2 * padPx) * doc.ratios[a.index]
+            listState.requestScrollToItem(a.index, (padPx - cur.y + a.fy * newSize).roundToInt())
+            offX = clampX(cur.x - a.fx * basePx * s, s)
+            scale = s
         }
 
         Box(
@@ -254,17 +255,30 @@ private fun PagesView(doc: PdfDoc) {
                 .pointerInput(basePx) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        var anchor: Anchor? = null
+                        var lastCount = 0
                         do {
                             val ev = awaitPointerEvent(PointerEventPass.Initial)
-                            if (ev.changes.size >= 2) {
-                                val z = ev.calculateZoom()
-                                val prevC = ev.calculateCentroid(useCurrent = false)
-                                val curC = ev.calculateCentroid(useCurrent = true)
-                                if (prevC.isSpecified && curC.isSpecified) zoomAbout(prevC, curC, z)
+                            val n = ev.changes.count { it.pressed }
+                            if (n >= 2) {
+                                val cur = ev.calculateCentroid(useCurrent = true)
+                                if (cur.isSpecified) {
+                                    val a = anchor
+                                    if (a == null || n != lastCount) {
+                                        anchor = anchorAt(cur)
+                                    } else {
+                                        applyAnchor(a, cur, scale * ev.calculateZoom())
+                                    }
+                                }
+                                lastCount = n
                                 ev.changes.forEach { it.consume() }
-                            } else if (scale > 1f) {
-                                val c = ev.changes.first()
-                                offX = clampX(offX + c.positionChange().x, scale)
+                            } else {
+                                anchor = null
+                                lastCount = n
+                                if (scale > 1f && n == 1) {
+                                    val c = ev.changes.first()
+                                    offX = clampX(offX + c.positionChange().x, scale)
+                                }
                             }
                         } while (ev.changes.any { it.pressed })
                         renderScale = scale
@@ -273,7 +287,7 @@ private fun PagesView(doc: PdfDoc) {
                 .pointerInput(basePx) {
                     detectTapGestures(onDoubleTap = { o ->
                         val target = if (scale > 1.5f) 1f else 2.5f
-                        zoomAbout(o, o, target / scale)
+                        applyAnchor(anchorAt(o), o, target)
                         renderScale = scale
                     })
                 }
