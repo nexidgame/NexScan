@@ -363,7 +363,7 @@ private fun PagesView(doc: PdfDoc) {
                                     if (n == 1) {
                                         if (lastN != 1) vt.resetTracking()
                                         ev.changes.firstOrNull { it.pressed }?.let { vt.addPointerInputChange(it) }
-                                    } else {
+                                    } else if (n >= 2) {
                                         vt.resetTracking()
                                     }
                                     ev.changes.forEach { if (it.positionChanged()) it.consume() }
