@@ -11,11 +11,12 @@ import android.os.ParcelFileDescriptor
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -24,12 +25,13 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -55,7 +57,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
@@ -64,6 +69,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +80,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import kotlin.math.roundToInt
 
 class PdfDoc(private val renderer: PdfRenderer, private val pfd: ParcelFileDescriptor) {
     private val lock = Mutex()
@@ -81,6 +88,14 @@ class PdfDoc(private val renderer: PdfRenderer, private val pfd: ParcelFileDescr
     @Volatile
     private var closed = false
     val pageCount: Int = renderer.pageCount
+
+    val ratios: FloatArray = FloatArray(pageCount) { i ->
+        try {
+            renderer.openPage(i).use { it.width.toFloat() / it.height }
+        } catch (_: Exception) {
+            0.707f
+        }
+    }
 
     suspend fun render(index: Int, width: Int): Bitmap? = lock.withLock {
         if (closed) {
@@ -202,42 +217,73 @@ fun PdfViewer(uri: Uri, title: String, onBack: () -> Unit) {
 private fun PagesView(doc: PdfDoc) {
     val density = LocalDensity.current
     val listState = rememberLazyListState()
-    val hScroll = rememberScrollState()
     var scale by remember { mutableFloatStateOf(1f) }
     var renderScale by remember { mutableFloatStateOf(1f) }
+    var offX by remember { mutableFloatStateOf(0f) }
 
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
         val baseW = maxWidth
         val basePx = with(density) { baseW.toPx() }
+        val padPx = with(density) { 8.dp.toPx() }
+
+        fun clampX(x: Float, s: Float): Float = x.coerceIn(-(basePx * s - basePx), 0f)
+
+        // Zoom dengan titik tetap: titik 'prev' (posisi jari sebelumnya) pindah ke 'cur'.
+        fun zoomAbout(prev: Offset, cur: Offset, z: Float) {
+            val old = scale
+            val new = (old * z).coerceIn(1f, 4f)
+            val r = new / old
+            val info = listState.layoutInfo
+            val item = info.visibleItemsInfo.lastOrNull { it.offset <= prev.y }
+                ?: info.visibleItemsInfo.firstOrNull()
+            if (item != null && item.size > 0) {
+                val oldW = basePx * old - 2 * padPx
+                val newW = basePx * new - 2 * padPx
+                val f = (prev.y - item.offset) / item.size
+                val newSize = item.size * newW / oldW
+                listState.requestScrollToItem(item.index, (padPx - cur.y + f * newSize).roundToInt())
+            }
+            offX = clampX(cur.x - (prev.x - offX) * r, new)
+            scale = new
+        }
 
         Box(
             Modifier
                 .fillMaxSize()
-                .pointerInput(Unit) {
+                .clipToBounds()
+                .pointerInput(basePx) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                         do {
                             val ev = awaitPointerEvent(PointerEventPass.Initial)
                             if (ev.changes.size >= 2) {
                                 val z = ev.calculateZoom()
-                                if (z != 1f) scale = (scale * z).coerceIn(1f, 4f)
+                                val prevC = ev.calculateCentroid(useCurrent = false)
+                                val curC = ev.calculateCentroid(useCurrent = true)
+                                if (prevC.isSpecified && curC.isSpecified) zoomAbout(prevC, curC, z)
                                 ev.changes.forEach { it.consume() }
+                            } else if (scale > 1f) {
+                                val c = ev.changes.first()
+                                offX = clampX(offX + c.positionChange().x, scale)
                             }
                         } while (ev.changes.any { it.pressed })
                         renderScale = scale
                     }
                 }
-                .pointerInput(Unit) {
-                    detectTapGestures(onDoubleTap = {
-                        val t = if (scale > 1.5f) 1f else 2f
-                        scale = t
-                        renderScale = t
+                .pointerInput(basePx) {
+                    detectTapGestures(onDoubleTap = { o ->
+                        val target = if (scale > 1.5f) 1f else 2.5f
+                        zoomAbout(o, o, target / scale)
+                        renderScale = scale
                     })
                 }
-                .horizontalScroll(hScroll)
         ) {
             LazyColumn(
-                modifier = Modifier.width(baseW * scale).fillMaxHeight(),
+                modifier = Modifier
+                    .wrapContentWidth(Alignment.Start, unbounded = true)
+                    .width(baseW * scale)
+                    .fillMaxHeight()
+                    .offset { IntOffset(offX.roundToInt(), 0) },
                 state = listState,
                 contentPadding = PaddingValues(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -265,20 +311,16 @@ private fun PagesView(doc: PdfDoc) {
 @Composable
 private fun PageItem(doc: PdfDoc, index: Int, widthPx: Int) {
     var bmp by remember(index) { mutableStateOf<Bitmap?>(null) }
-    var ratio by remember(index) { mutableFloatStateOf(0.707f) }
 
     LaunchedEffect(index, widthPx) {
         val b = withContext(Dispatchers.IO) { doc.render(index, widthPx) }
-        if (b != null) {
-            bmp = b
-            ratio = b.width.toFloat() / b.height
-        }
+        if (b != null) bmp = b
     }
 
     Box(
         Modifier
             .fillMaxWidth()
-            .aspectRatio(ratio)
+            .aspectRatio(doc.ratios[index])
             .shadow(2.dp, RoundedCornerShape(4.dp))
             .background(Color.White)
     ) {
